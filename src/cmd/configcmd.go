@@ -119,13 +119,15 @@ func runConfigShow(args []string) error {
 		"ngc_base_url":    firstNonEmpty(p.NGCBaseURL, ngcDefaultBaseURL),
 		"gdn_base_url":    firstNonEmpty(p.GDNBaseURL, gdnGatewayBaseURL),
 		"client_base_url": firstNonEmpty(p.ClientBaseURL, clientDefaultURL),
+		"session_host":    p.SessionHost,
+		"launch_preset":   p.LaunchPreset,
 	}
 	if *asJSON {
 		return printJSON(resolved)
 	}
 
 	fmt.Printf("Org %s\n", orgFullName(org, p.DisplayName))
-	for _, k := range []string{"api_key", "ngc_base_url", "gdn_base_url", "client_base_url"} {
+	for _, k := range []string{"api_key", "ngc_base_url", "gdn_base_url", "client_base_url", "session_host", "launch_preset"} {
 		if resolved[k] != "" {
 			fmt.Printf("  %-16s %s\n", k, resolved[k])
 		}
@@ -135,11 +137,13 @@ func runConfigShow(args []string) error {
 
 // configSetFlags are the org settings config set can write.
 type configSetFlags struct {
-	org        *string
-	apiKey     *string
-	ngcBase    *string
-	gdnBase    *string
-	clientBase *string
+	org          *string
+	apiKey       *string
+	ngcBase      *string
+	gdnBase      *string
+	clientBase   *string
+	sessionHost  *string
+	launchPreset *string
 }
 
 func registerConfigSetFlags(fs *flag.FlagSet) *configSetFlags {
@@ -149,6 +153,8 @@ func registerConfigSetFlags(fs *flag.FlagSet) *configSetFlags {
 	c.ngcBase = fs.String("ngc-base-url", "", "NGC API base URL override")
 	c.gdnBase = fs.String("gdn-base-url", "", "GDN gateway base URL override")
 	c.clientBase = fs.String("client-base-url", "", "GDN client base URL override")
+	c.sessionHost = fs.String("session-host", "", "default session host for app launch")
+	c.launchPreset = fs.String("launch-preset", "", "default client preset for app launch")
 	hideFlagDefault(fs, "org")
 	return c
 }
@@ -167,6 +173,12 @@ func (c *configSetFlags) apply(p orgConfig, set map[string]bool) orgConfig {
 	}
 	if set["client-base-url"] {
 		p.ClientBaseURL = *c.clientBase
+	}
+	if set["session-host"] {
+		p.SessionHost = *c.sessionHost
+	}
+	if set["launch-preset"] {
+		p.LaunchPreset = *c.launchPreset
 	}
 	if p.APIKey != "" {
 		// Cache the name so reads never make this request. It may change on the
@@ -187,7 +199,8 @@ func runConfigSet(args []string) error {
 	fs.Usage = commandHelpWithExamples(fs, "config set", "Create or update an org's stored settings in the config file. Only the flags you pass are changed.",
 		[]string{
 			"gdn config set --org my-org --api-key nvapi-...",
-			"gdn config set --org my-org --gdn-base-url https://api.stg.gdn.nvidia.com",
+			"gdn config set --org my-org --gdn-base-url https://<gateway-host> --client-base-url https://<client-host>",
+			"gdn config set --org my-org --session-host <session-host> --launch-preset <preset>",
 		},
 		helpSection{"Required", []string{
 			"--org ORG               org to create or update (env NGC_ORG)",
@@ -199,6 +212,8 @@ func runConfigSet(args []string) error {
 			"--ngc-base-url URL      NGC API base URL override",
 			"--gdn-base-url URL      GDN gateway base URL override",
 			"--client-base-url URL   GDN client base URL override",
+			"--session-host HOST     default session host for app launch",
+			"--launch-preset NAME    default client preset for app launch",
 		}},
 	)
 	if err := fs.Parse(args); err != nil {

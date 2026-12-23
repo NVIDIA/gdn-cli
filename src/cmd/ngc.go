@@ -610,7 +610,7 @@ func (c *ngcClient) putPartOnce(ctx context.Context, hc *http.Client, url string
 		body = http.NoBody
 	}
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPut, url, body)
+	req, err := newRequest(reqCtx, http.MethodPut, url, body)
 	if err != nil {
 		return "", err
 	}

@@ -653,7 +653,7 @@ func TestValidationErrorsShowErrorUsageThenFix(t *testing.T) {
 // TestRunLaunchAppSuccess verifies the happy path: nonce is fetched from the
 // GIO endpoint and the printed launch URL contains all expected query params.
 func TestRunLaunchAppSuccess(t *testing.T) {
-	var gotPath, gotAuth, gotClientType string
+	var gotPath, gotAuth, gotClientType, gotUserAgent string
 	var gotBody struct {
 		ApplicationID string `json:"applicationId"`
 	}
@@ -662,6 +662,7 @@ func TestRunLaunchAppSuccess(t *testing.T) {
 		gotPath = r.URL.Path + "?" + r.URL.RawQuery
 		gotAuth = r.Header.Get("Authorization")
 		gotClientType = r.Header.Get("NV-Client-Type")
+		gotUserAgent = r.Header.Get("User-Agent")
 		raw, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(raw, &gotBody)
 		writeJSON(w, `{"nonce":"test-nonce-xyz"}`)
@@ -693,6 +694,9 @@ func TestRunLaunchAppSuccess(t *testing.T) {
 	}
 	if gotClientType != "GDNSDK" {
 		t.Errorf("NV-Client-Type = %q, want GDNSDK", gotClientType)
+	}
+	if want := "gdn-cli/" + version; gotUserAgent != want {
+		t.Errorf("User-Agent = %q, want %q", gotUserAgent, want)
 	}
 	if gotBody.ApplicationID != "app-42" {
 		t.Errorf("request applicationId = %q, want app-42", gotBody.ApplicationID)

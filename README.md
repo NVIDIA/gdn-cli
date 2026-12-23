@@ -41,7 +41,46 @@ codesign -dv --verbose=4 ./gdn 2>&1 | grep -E 'Authority|TeamIdentifier'
 spctl --assess --type install -vv ./gdn
 ```
 
-Linux binaries are not signed; rely on `checksums.txt`.
+Linux: `checksums.txt` and the Linux archives carry detached GPG signatures
+(`*.asc`) made with the NVIDIA GDN CLI release key, fingerprint:
+
+```text
+44FF 07FF D0C2 8849 D54A  D07F AD63 E1E6 7BFC 0054
+```
+
+Get the public key from `keys/gdn_cli_release.pub.asc` in this repository (it
+is also attached to each release). Set `KEY` to where you saved it and `ARCHIVE`
+to the archive you downloaded.
+The script runs in a subshell, so a failure never closes your shell or changes
+your keyring. It refuses to continue unless the key's fingerprint is the one
+above, verifies in a temporary keyring that holds only that key, and passes a
+file only when the signature's primary-key fingerprint (`VALIDSIG`) is that
+fingerprint and the signature is not bad, expired or from a revoked or expired
+key. It exits non-zero if any file fails:
+
+```bash
+(
+  FPR=44FF07FFD0C28849D54AD07FAD63E1E67BFC0054
+  KEY=keys/gdn_cli_release.pub.asc        # or the copy from the release assets
+  ARCHIVE=gdn_1.2.3_linux_amd64.tar.gz    # the archive you downloaded
+  GNUPGHOME="$(mktemp -d)" || exit 1; export GNUPGHOME
+  trap 'rm -rf "$GNUPGHOME"' EXIT
+  gpg --with-colons --import-options show-only --import "$KEY" 2>/dev/null |
+    awk -F: '$1=="fpr"{print $10}' | grep -qx "$FPR" || { echo "wrong key"; exit 1; }
+  gpg --batch --import "$KEY" 2>/dev/null
+  rc=0
+  for f in checksums.txt "$ARCHIVE"; do
+    st="$(gpg --batch --status-fd 1 --verify "$f.asc" "$f" 2>/dev/null)"
+    if grep -q "^\[GNUPG:\] VALIDSIG .* $FPR\$" <<<"$st" &&
+       ! grep -Eq '^\[GNUPG:\] (BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG)' <<<"$st"; then
+      echo "$f: OK"
+    else
+      echo "$f: FAILED"; rc=1
+    fi
+  done
+  exit $rc
+)
+```
 
 ### Setup
 
@@ -111,11 +150,19 @@ Scope any command to an org with `--org <org>` (or `NGC_ORG`); the matching stor
 
 ```bash
 gdn config set --org my-org \
-  --gdn-base-url https://api.stg.gdn.nvidia.com \
-  --client-base-url https://stg.client.gdn.nvidia.com
+  --gdn-base-url https://<gateway-host> \
+  --client-base-url https://<client-host>
 ```
 
-You can also override streaming features for a single session, pass partner secure data, and tag the session with a stream lookup id or user id; all of these are bound to the session nonce at launch:
+An environment can also need a specific session host or client preset for every launch. Store them on the org so `gdn app launch` uses them without flags; `--session-host` and `--preset` (or `GDN_SESSION_HOST` and `GDN_LAUNCH_PRESET`) still override them per launch:
+
+```bash
+gdn config set --org my-org \
+  --session-host <session-host> \
+  --launch-preset <preset>
+```
+
+You can also override streaming features for a single session, pass partner secure data, stream to a debug seat by its id (`--stream-lookup-id`, sent as `streamLookupId`), or tag the session with a user id; all of these are bound to the session nonce at launch:
 
 ```bash
 # Override applicationFeatures (JSON object; inline, @file, or - for stdin)
@@ -123,7 +170,7 @@ You can also override streaming features for a single session, pass partner secu
 gdn app launch --app-id <app-id> \
   --app-features '{"TOUCH_SUPPORT": true, "MAX_BIT_RATE": 100}' \
   --partner-secure-data <secure-data> \
-  --stream-lookup-id <stream-lookup-id> \
+  --stream-lookup-id <seat-id> \
   --user-id <user-id>
 ```
 
@@ -142,14 +189,17 @@ Run `gdn --help` for command groups, and `gdn <group> <command> --help` for exac
 | Check credentials and the instance names GDN offers | `gdn config check` |
 | Create a new app from a folder | `gdn app create --dir ./my-app --app-name my-app-1 --version 1.0.0` |
 | Add a new version to an app | `gdn app version add --app-id <app-id> --dir ./my-app --version 1.1.0` |
+| Set an app's default version | `gdn app version set-default --app-id <app-id> --version-id <ver>` |
 | Update an app without uploading | `gdn app update --app-id <app-id> [flags]` |
+| Pre-cache a version before sessions start | `gdn app version update --app-id <app-id> --version-id <ver> --cache-policy PRE_CACHE` |
+| Show the cache status of a version | `gdn app version cache-status --app-id <app-id> --version-id <ver>` |
 | Clone an existing app | `gdn app clone --app-id <app-id>` |
 | Launch an app | `gdn app launch --app-id <app-id>` |
-| List apps | `gdn app list` |
+| List apps and their reservations | `gdn app list` |
 | Upload only to NGC | `gdn resource upload --dir ./my-app --name my-app-1 --version 1.0.0` |
 | Update NGC resource (base version + new files) | `gdn resource update --name my-app-1 --base-version 1.0.0 --version 1.0.1 --file ./install.cmd` |
 | List NGC resources | `gdn resource list` |
-| Delete an app | `gdn app delete --app-id <app-id>` |
+| Delete an app | `gdn app delete --app-id <app-id>` (add `--force` to delete even when a live reservation is bound, or when GDN cannot reach CRS to check) |
 | Delete a resource version | `gdn resource delete --name my-app-1 --version 1.0.0` |
 
 Use `--dry-run` on upload/create/delete commands to preview work without making API calls.
@@ -249,14 +299,30 @@ gdn app version add --org my-org \
   --launch-config @launch.json
 ```
 
-`executablePath` is relative to the startup resource; the CLI expands it to the seat's `%GDN_ROOT%` path. `environment` is an array of `{ "key": ..., "value": ... }` objects (total size under 4096 bytes); `--env-var KEY:VALUE` splits on the first colon, so values may contain colons. The JSON document also accepts `appLogPaths` and `appCrashdumpPaths`. Adding a version does not change which version is served to users; promote it with `gdn app set-production --app-id <id> --version-id <ver>` when ready.
+`executablePath` is relative to the startup resource; the CLI expands it to the seat's `%GDN_ROOT%` path. `environment` is an array of `{ "key": ..., "value": ... }` objects (total size under 4096 bytes); `--env-var KEY:VALUE` splits on the first colon, so values may contain colons. The JSON document also accepts `appLogPaths` and `appCrashdumpPaths`. Adding a version does not change the default version served to users; set it with `gdn app version set-default --app-id <id> --version-id <ver>` when ready.
+
+**4. Pre-cache a version**
+
+```bash
+gdn app version update --org my-org \
+  --app-id 019e3c18-f740-78a6-a515-37fcbf3f7047 \
+  --version-id <ver> \
+  --cache-policy PRE_CACHE \
+  --pre-cache-until 2026-12-31T00:00:00Z
+
+gdn app version cache-status --org my-org \
+  --app-id 019e3c18-f740-78a6-a515-37fcbf3f7047 \
+  --version-id <ver>
+```
+
+The cache policy says what GDN does with the caches of a version. `PRE_CACHE` builds a cache of the version's content in every metro region of the application's coverage areas before any session starts, and keeps it fresh until `--pre-cache-until` (no end when omitted). `ON_DEMAND`, GDN's default, builds the cache on the first session in each metro region. `--cache-policy default` removes the stored policy, so `ON_DEMAND` applies again. `gdn app create` and `gdn app version add` take the same `--cache-policy` and `--pre-cache-until` flags; without them, the new version has GDN's default. `gdn app clone` does not copy the cache policy. GDN refuses `PRE_CACHE` with an error when pre-caching is not available to the account. `cache-status` shows the policy that applies, and the state and readiness of the caches by coverage area and by artifact; `--json` prints GDN's response unchanged.
 
 Non-production launch example (point the org at another environment's gateway and client, then launch):
 
 ```bash
 gdn config set --org my-org \
-  --gdn-base-url https://api.stg.gdn.nvidia.com \
-  --client-base-url https://stg.client.gdn.nvidia.com
+  --gdn-base-url https://<gateway-host> \
+  --client-base-url https://<client-host>
 gdn app launch --app-id 019e3c18-f740-78a6-a515-37fcbf3f7047 --open=false
 ```
 

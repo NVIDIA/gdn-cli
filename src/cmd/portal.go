@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -262,6 +263,7 @@ type createVersionReq struct {
 	VersionName  string        `json:"versionName,omitempty"`
 	LaunchConfig launchConfig  `json:"launchConfig"`
 	Artifacts    []artifactRef `json:"artifacts"`
+	CachePolicy  *cachePolicy  `json:"cachePolicy,omitempty"`
 }
 
 type createAppReq struct {
@@ -279,6 +281,8 @@ type gdnVersion struct {
 	Status       string        `json:"status"`
 	LaunchConfig launchConfig  `json:"launchConfig"`
 	Artifacts    []artifactRef `json:"artifacts"`
+	// CachePolicy is the stored policy; nil means GDN's default, ON_DEMAND.
+	CachePolicy *cachePolicy `json:"cachePolicy,omitempty"`
 }
 
 type listApplicationVersionsResponse struct {
@@ -316,6 +320,27 @@ type gdnApp struct {
 	// list — so len(Versions) is at most 1 and must not be used as a count.
 	VersionCount int          `json:"versionCount"`
 	Versions     []gdnVersion `json:"versions"`
+	// Reserved and ReservationCount are nil when GDN could not read the
+	// application's reservations; nil means unknown, never none.
+	Reserved         *reservedEntries `json:"reserved,omitempty"`
+	ReservationCount *int             `json:"reservationCount,omitempty"`
+}
+
+// reservedEntries is the instance names and coverage areas of an
+// application's active reservations.
+type reservedEntries struct {
+	InstanceNames []string `json:"instanceNames"`
+	CoverageAreas []string `json:"coverageAreas"`
+}
+
+// version returns the embedded version with the given id, or nil.
+func (a *gdnApp) version(id string) *gdnVersion {
+	for i := range a.Versions {
+		if a.Versions[i].ID == id {
+			return &a.Versions[i]
+		}
+	}
+	return nil
 }
 
 func (a *gdnApp) initialVersionID() string {
@@ -456,7 +481,7 @@ func (c *portalClient) getAppVersions(ctx context.Context, appID string) ([]gdnV
 }
 
 // listVersions returns an application's versions and its current default
-// (production) version id. The app payload carries defaultVersionId but
+// version id. The app payload carries defaultVersionId but
 // embeds only the current version, so the full list and the default id come
 // from two calls: the versions endpoint and the app GET.
 func (c *portalClient) listVersions(ctx context.Context, appID string) ([]gdnVersion, string, error) {
@@ -487,11 +512,64 @@ func (c *portalClient) createVersion(ctx context.Context, appID string, req crea
 	return &out, nil
 }
 
-func (c *portalClient) deleteApp(ctx context.Context, appID string) error {
-	if err := c.delete(ctx, c.appsURL(appID)); err != nil {
-		return fmt.Errorf("delete application: %w", err)
+// deleteApp deletes an application. GDN refuses with 409 while a live
+// reservation is bound to it and with 503 when it cannot check; force=true
+// deletes in both cases.
+func (c *portalClient) deleteApp(ctx context.Context, appID string, force bool) error {
+	url := c.appsURL(appID)
+	if force {
+		url += "?force=true"
+	}
+	if err := c.delete(ctx, url); err != nil {
+		return deleteAppError(appID, force, err)
 	}
 	return nil
+}
+
+// problemReservationCheckUnavailable is the problem type of the 503 that
+// Delete Application returns when GDN cannot reach CRS.
+const problemReservationCheckUnavailable = "urn:kaizen:problem-details:reservation-check-unavailable"
+
+// userMessageError carries a message written for the CLI user and keeps the
+// underlying error for errors.Is and errors.As.
+type userMessageError struct {
+	msg string
+	err error
+}
+
+func (e *userMessageError) Error() string { return e.msg }
+func (e *userMessageError) Unwrap() error { return e.err }
+
+// gdnDetail renders the detail and request ID of a problem response, so that
+// support can find the request. It is empty when the response has neither.
+func gdnDetail(p problemDetails) string {
+	switch {
+	case p.Detail != "" && p.RequestID != "":
+		return fmt.Sprintf("\nGDN reported: %s (request ID %s)", p.Detail, p.RequestID)
+	case p.Detail != "":
+		return "\nGDN reported: " + p.Detail
+	case p.RequestID != "":
+		return "\nRequest ID: " + p.RequestID
+	}
+	return ""
+}
+
+// deleteAppError explains a refused delete and how to override it.
+func deleteAppError(appID string, force bool, err error) error {
+	var se *httpStatusError
+	if !force && errors.As(err, &se) {
+		switch {
+		case se.Code == http.StatusConflict:
+			return &userMessageError{err: err, msg: fmt.Sprintf(
+				"application %s was not deleted: a live reservation is bound to it, and deleting the application would leave paid capacity bound to an application that no longer exists.\n"+
+					"Read the live reservations from CRS. To delete the application anyway, run the command again with --force.", appID) + gdnDetail(se.problem())}
+		case se.isReservationCheckUnavailable():
+			return &userMessageError{err: err, msg: fmt.Sprintf(
+				"application %s was not deleted: GDN could not reach CRS to check for live reservations.\n"+
+					"Run the command again later. To delete the application without the check, run it again with --force.", appID)}
+		}
+	}
+	return fmt.Errorf("delete application: %w", err)
 }
 
 // setDefaultVersion PATCHes the app to point defaultVersionId at versionID.

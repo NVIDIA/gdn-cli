@@ -3,6 +3,7 @@
 | Package | License |
 | --- | --- |
 | `github.com/cpuguy83/go-md2man/v2 v2.0.6` | MIT |
+| `github.com/go-jose/go-jose/v4 v4.1.5` | Apache-2.0 AND BSD-3-Clause |
 | `github.com/inconshreveable/mousetrap v1.1.0` | Apache-2.0 |
 | `github.com/russross/blackfriday/v2 v2.1.0` | BSD-2-Clause |
 | `github.com/spf13/cobra v1.10.2` | Apache-2.0 |

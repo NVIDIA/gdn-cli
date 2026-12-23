@@ -92,6 +92,7 @@ func newRootCommand() *cobra.Command {
 	root.SetHelpFunc(cobraHelp)
 
 	root.AddCommand(newAppCommand())
+	root.AddCommand(newDebugSeatCommand())
 	root.AddCommand(newResourceCommand())
 	root.AddCommand(newConfigCommand())
 	root.AddCommand(newVersionCommand())

@@ -92,6 +92,8 @@ func TestLeafHelpHasActionableExamples(t *testing.T) {
 		{"app", "launch"},
 		{"app", "list"},
 		{"app", "version", "add"},
+		{"app", "version", "list"},
+		{"app", "version", "set-default"},
 		{"resource", "upload"},
 		{"resource", "update"},
 		{"resource", "delete"},
@@ -117,6 +119,13 @@ func TestLeafHelpHasActionableExamples(t *testing.T) {
 			}
 			if strings.Contains(got, "All flags:") {
 				t.Fatalf("%s compact help should not include full flag dump:\n%s", name, got)
+			}
+			if name == "app version set-default" || name == "app version list" {
+				for _, want := range []string{"default version", "gdn " + name + " --app-id"} {
+					if !strings.Contains(got, want) {
+						t.Errorf("%s help missing %q:\n%s", name, want, got)
+					}
+				}
 			}
 		})
 	}
@@ -168,6 +177,28 @@ func TestGroupHelpIsCompactWithHelpAllEscapeHatch(t *testing.T) {
 	for _, want := range []string{"Commands:", "Global flags:", "--org"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("full group help missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestAppHelpAndCompletionHideDeprecatedCommands(t *testing.T) {
+	for _, args := range [][]string{{"app", "--help"}, {"__complete", "app", ""}} {
+		root := newRootCommand()
+		var out bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(io.Discard)
+		root.SetArgs(args)
+		if err := root.Execute(); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		got := out.String()
+		if !strings.Contains(got, "version") {
+			t.Errorf("%v missing the version command:\n%s", args, got)
+		}
+		for _, legacy := range []string{"set-production", "promote"} {
+			if strings.Contains(got, legacy) {
+				t.Errorf("%v includes deprecated command %s:\n%s", args, legacy, got)
+			}
 		}
 	}
 }

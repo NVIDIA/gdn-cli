@@ -48,6 +48,9 @@ type options struct {
 	// AppFeatures holds the applicationFeatures fields to send when creating a
 	// new app. GDN applies its own default to every field left out.
 	AppFeatures *appFeature
+	// CachePolicy is sent in the create request of the version; nil leaves it
+	// out, so GDN's default, ON_DEMAND, applies.
+	CachePolicy *cachePolicy
 }
 
 type result struct {
@@ -163,6 +166,7 @@ func publish(ctx context.Context, ngc *ngcClient, portal *portalClient, opts opt
 		VersionName:  opts.VersionName,
 		LaunchConfig: launch,
 		Artifacts:    artifacts,
+		CachePolicy:  opts.CachePolicy,
 	}
 	if opts.ExistingAppID != "" {
 		return addVersionToApp(ctx, portal, opts.ExistingAppID, version, res, log)
@@ -219,8 +223,8 @@ func publishArtifacts(ctx context.Context, ngc *ngcClient, opts options, log log
 	return artifacts, res, nil
 }
 
-// addVersionToApp adds the version to an existing app and promotes it to
-// default.
+// addVersionToApp adds the version to an existing app without changing its
+// default version. Use "gdn app version set-default" to change the default.
 func addVersionToApp(ctx context.Context, portal *portalClient, appID string, version createVersionReq, res *result, log logger) (*result, error) {
 	ver, err := portal.createVersion(ctx, appID, version)
 	if err != nil {
@@ -228,11 +232,17 @@ func addVersionToApp(ctx context.Context, portal *portalClient, appID string, ve
 	}
 	res.AppID, res.VersionID = appID, ver.ID
 	log("added version %s (%s) to app %s", ver.ID, ver.Status, appID)
-	if err := portal.setDefaultVersion(ctx, appID, ver.ID); err != nil {
-		return res, err
-	}
-	log("set default version to %s", ver.ID)
+	warnIfCachePolicyIgnored(version, ver, log)
+	log("default version unchanged; run \"gdn app version set-default --app-id %s --version-id %s\" to make it the default", appID, ver.ID)
 	return res, nil
+}
+
+// warnIfCachePolicyIgnored logs a warning when the create request carried a
+// cache policy and the created version came back without one.
+func warnIfCachePolicyIgnored(req createVersionReq, created *gdnVersion, log logger) {
+	if req.CachePolicy != nil && created.CachePolicy == nil {
+		log("%s", formatWarning(cachePolicyIgnoredWarning(created.ID)))
+	}
 }
 
 // createAppWithVersion creates a new app around the version and promotes that
@@ -252,6 +262,9 @@ func createAppWithVersion(ctx context.Context, portal *portalClient, opts option
 	}
 	res.AppID, res.VersionID = app.ID, app.initialVersionID()
 	log("created application %s with version %s", app.ID, res.VersionID)
+	if created := app.version(res.VersionID); created != nil {
+		warnIfCachePolicyIgnored(version, created, log)
+	}
 	if err := portal.setDefaultVersion(ctx, app.ID, res.VersionID); err != nil {
 		return res, err
 	}

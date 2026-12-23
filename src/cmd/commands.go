@@ -130,10 +130,10 @@ func registerLaunchAppFlags(fs *flag.FlagSet) *launchAppFlags {
 	l.mediaType = fs.String(flagUpstreamMediaType, envOr("GDN_MEDIA_TYPE", ""), "upstream media type, e.g. AUDIO (env GDN_MEDIA_TYPE) (optional)")
 	l.appFeaturesJSON = fs.String(flagAppFeatures, "", "override applicationFeatures for this session as a JSON object (inline, @file, or - for stdin)")
 	l.partnerSecureData = fs.String("partner-secure-data", "", "partnerSecureData string bound to the session nonce (optional)")
-	l.streamLookupID = fs.String("stream-lookup-id", "", "streamLookupId bound to the session nonce (optional)")
+	l.streamLookupID = fs.String("stream-lookup-id", "", "debug seat id to stream to, sent as streamLookupId in the session nonce (optional)")
 	l.userID = fs.String("user-id", "", "userId bound to the session nonce (optional)")
-	l.sessionHost = fs.String("session-host", envOr("GDN_SESSION_HOST", ""), "route the session to a specific host (env GDN_SESSION_HOST) (optional)")
-	l.preset = fs.String("preset", "", "add a preset query param to the client URL (optional)")
+	l.sessionHost = fs.String("session-host", envOr("GDN_SESSION_HOST", ""), "route the session to a specific host (env GDN_SESSION_HOST, or session_host in the org config) (optional)")
+	l.preset = fs.String("preset", envOr("GDN_LAUNCH_PRESET", ""), "add a preset query param to the client URL (env GDN_LAUNCH_PRESET, or launch_preset in the org config) (optional)")
 	l.open = fs.Bool("open", true, "open the launch URL in the default browser; use --open=false to print it")
 	hideFlagDefaults(fs,
 		"org", "version-id", flagUpstreamMediaType,
@@ -206,7 +206,7 @@ func sessionServerAddress(gatewayURL, override string) string {
 func fetchLaunchNonce(ctx context.Context, endpoint, apiKey string, nonceBody map[string]any) (string, error) {
 	nonceBodyJSON, _ := json.Marshal(nonceBody)
 	body := strings.NewReader(string(nonceBodyJSON))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
+	req, err := newRequest(ctx, http.MethodPost, endpoint, body)
 	if err != nil {
 		return "", err
 	}
@@ -302,29 +302,92 @@ func parseAppFeaturesOverride(val string) (json.RawMessage, error) {
 }
 
 // openBrowser opens url in the user's default browser.
-// On Linux it detects WSL and uses explorer.exe; otherwise xdg-open.
 func openBrowser(url string) error {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
+	name, args := browserCommand(runtime.GOOS, url)
+	cmd := exec.Command(name, args...)
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	return cmd.Start()
+}
+
+// browserCommand returns the program and arguments that open url on goos.
+// On Windows the URL goes to url.dll's FileProtocolHandler through
+// rundll32.exe, not through `cmd /c start`: Go does not quote an argument
+// without spaces, so cmd.exe would end the command at the first '&' of the
+// query string and the browser would get only the first parameter. On Linux
+// it detects WSL and uses wslview or explorer.exe; otherwise xdg-open.
+func browserCommand(goos, url string) (string, []string) {
+	switch goos {
 	case "darwin":
-		cmd = exec.Command("open", url)
+		return "open", []string{url}
 	case "windows":
-		cmd = exec.Command("cmd", "/c", "start", url)
+		return windowsRundll32Path(), []string{"url.dll,FileProtocolHandler", url}
 	default: // linux + WSL
 		if isWSL() {
 			// explorer.exe is always available in WSL2; wslview requires wslu.
 			if path, err := exec.LookPath("wslview"); err == nil {
-				cmd = exec.Command(path, url)
-			} else {
-				cmd = exec.Command("explorer.exe", url)
+				return path, []string{url}
 			}
-		} else {
-			cmd = exec.Command("xdg-open", url)
+			return "explorer.exe", []string{url}
 		}
+		return "xdg-open", []string{url}
 	}
+}
+
+// openWindowsFile opens a local file with its default Windows association,
+// through `cmd /d /v:off /c start "" "<path>"`. The empty first argument is
+// the window title, which start otherwise takes from a quoted path. Go does
+// not quote an argument without spaces, and cmd.exe would end the command at
+// an unquoted '&' in the path (a user profile such as C:\Users\A&B), so the
+// command line is passed verbatim with the path in quotes.
+func openWindowsFile(path string) error {
+	cmd := windowsStartFileCmd(path)
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	return cmd.Start()
+}
+
+// windowsStartFileCmd returns the cmd.exe process that opens path, with its
+// command line set verbatim on Windows.
+func windowsStartFileCmd(path string) *exec.Cmd {
+	cmdExe := windowsCmdExePath()
+	cmd := exec.Command(cmdExe)
+	setWindowsCmdLine(cmd, windowsStartFileCmdLine(cmdExe, path))
+	return cmd
+}
+
+// windowsStartFileCmdLine returns the command line that opens path with cmd.exe's
+// start. /d skips AutoRun commands and /v:off turns off delayed expansion, so
+// '!' stays text. Inside the quotes cmd.exe treats '&', '|', '<', '>', '^' and
+// '(' as text, and a Windows path cannot contain '"'. cmd.exe still expands
+// %NAME% inside quotes when NAME is a set variable; the file name holds no '%'
+// (sanitizeForFilename), so only a directory named that way is affected.
+func windowsStartFileCmdLine(cmdExe, path string) string {
+	return `"` + cmdExe + `" /d /v:off /c start "" "` + path + `"`
+}
+
+// windowsCmdExePath returns an absolute path to cmd.exe rather than relying
+// on PATH lookup, which a writable PATH entry ahead of System32 could
+// otherwise hijack (go:S4036).
+func windowsCmdExePath() string {
+	return windowsSystem32Path("cmd.exe")
+}
+
+// windowsRundll32Path returns an absolute path to rundll32.exe, for the same
+// reason as windowsCmdExePath.
+func windowsRundll32Path() string {
+	return windowsSystem32Path("rundll32.exe")
+}
+
+// windowsSystem32Path returns the path of exe in System32. %SystemRoot% is
+// always set on real Windows; the literal fallback only matters for a
+// stripped-down or non-Windows test environment.
+func windowsSystem32Path(exe string) string {
+	root := os.Getenv("SystemRoot")
+	if root == "" {
+		root = `C:\Windows`
+	}
+	return root + `\System32\` + exe
 }
 
 // isWSL reports whether the process is running inside Windows Subsystem for Linux.
@@ -360,6 +423,8 @@ type uploadFlags struct {
 	envVars         envVarList
 	appFeatures     *string
 	displayModes    displayModeList
+	cachePolicy     *string
+	preCacheUntil   *string
 }
 
 func registerUploadFlags(fs *flag.FlagSet) *uploadFlags {
@@ -376,6 +441,8 @@ func registerUploadFlags(fs *flag.FlagSet) *uploadFlags {
 	fs.Var(&u.envVars, "env-var", "launch environment variable as <key>:<value> (repeatable); merged into launchConfig.environment")
 	u.appFeatures = fs.String(flagAppFeatures, "", "app-level applicationFeatures as JSON (inline, @file, or - for stdin)")
 	fs.Var(&u.displayModes, flagDisplayMode, "allowed display mode as RES@FPS, e.g. 4k@60 (repeatable; GDN's default applies when omitted)")
+	u.cachePolicy = fs.String(flagCachePolicy, "", usageCachePolicy)
+	u.preCacheUntil = fs.String(flagPreCacheUntil, "", usagePreCacheUntil)
 
 	u.apiKey = ngcAPIKeyFromEnv()
 	u.org = fs.String("org", envOr("NGC_ORG", ""), usageOrg)
@@ -423,6 +490,10 @@ func (u *uploadFlags) run(existingAppID string) error {
 	if err != nil {
 		return err
 	}
+	policy, err := parseCachePolicyFlags(*u.cachePolicy, *u.preCacheUntil, false)
+	if err != nil {
+		return err
+	}
 	var features *appFeature
 	instances := []string(u.instances)
 	if existingAppID == "" {
@@ -451,6 +522,7 @@ func (u *uploadFlags) run(existingAppID string) error {
 		StartupResource: *u.startupResource,
 		LaunchConfig:    launch,
 		AppFeatures:     features,
+		CachePolicy:     policy,
 	}, log)
 	if err != nil {
 		return err
@@ -1249,7 +1321,7 @@ func printCloneAppDryRun(src *gdnApp, req createAppReq) {
 }
 
 // promoteInitialVersion makes a freshly created app's first version its
-// production (default) version.
+// default version.
 func promoteInitialVersion(ctx context.Context, portal *portalClient, app *gdnApp) error {
 	versionID := app.initialVersionID()
 	if versionID == "" {
@@ -1380,7 +1452,8 @@ func runAddVersion(args []string) error {
 	setFlagUsage(fs, flagDisplayMode, usageIgnoredOnAdd)
 	hideFlagDefault(fs, flagSeatType)
 	appID := fs.String(flagAppID, "", "existing GDN application id to add the version to (required)")
-	fs.Usage = uploadHelp(fs, name, "Upload an app folder to NGC and add a version to an existing GDN application, or reference existing resources.", addVersionHelpSections, []string{
+	fs.Usage = uploadHelp(fs, name, "Upload an app folder to NGC and add a version to an existing GDN application, or reference existing resources.\n"+
+		"Adding a version leaves the app's default version unchanged. Use gdn app version set-default to change it.", addVersionHelpSections, []string{
 		"gdn app version add --app-id <id> --dir ./my-app --version 1.1.0 --app-name my-app-1",
 		"gdn app version add --app-id <id> --version 1.1.0 --resource my-app-1:1.1.0 --exec-path app.exe",
 		"gdn app version add --app-id <id> --dir ./my-app --version 1.1.0 --name my-app-1",
@@ -1813,12 +1886,14 @@ func runDeleteApp(args []string) error {
 	org := fs.String("org", envOr("NGC_ORG", ""), usageOrg)
 	yes := fs.Bool("yes", false, "skip the confirmation prompt")
 	fs.BoolVar(yes, "y", false, "skip the confirmation prompt (shorthand for --yes)")
+	force := fs.Bool("force", false, "delete even when a live reservation is bound to the application, or when GDN cannot reach CRS to check")
 	dryRun := fs.Bool(flagDryRun, false, "print what would be deleted, make no API calls")
 	hideFlagDefaults(fs, "org")
-	fs.Usage = commandHelpWithExamples(fs, "app delete", "Delete a GDN application and all of its versions.",
+	fs.Usage = commandHelpWithExamples(fs, "app delete", "Delete a GDN application and all of its versions.\nGDN refuses while a live reservation is bound to the application, and when it cannot reach CRS to check. Use --force to delete anyway.",
 		[]string{
 			"gdn app delete --app-id <id> --dry-run",
 			"gdn app delete --app-id <id> --yes",
+			"gdn app delete --app-id <id> --force",
 		},
 		helpSection{"Required", []string{
 			"--app-id ID             GDN application id to delete",
@@ -1827,6 +1902,7 @@ func runDeleteApp(args []string) error {
 		helpSection{"Common", []string{
 			"--dry-run               print what would be deleted",
 			"--yes, -y               skip the confirmation prompt",
+			"--force                 delete even when a live reservation is bound, or when GDN cannot reach CRS to check",
 		}},
 	)
 	if err := fs.Parse(args); err != nil {
@@ -1843,6 +1919,9 @@ func runDeleteApp(args []string) error {
 	}
 
 	target := fmt.Sprintf("GDN application %s (org %s)", *appID, firstNonEmpty(*org, dryRunPlaceholder))
+	if *force {
+		target += " with --force"
+	}
 	if *dryRun {
 		fmt.Printf("[dry-run] would delete %s\n", target)
 		return nil
@@ -1853,7 +1932,7 @@ func runDeleteApp(args []string) error {
 
 	ctx, stop := signalCtx()
 	defer stop()
-	if err := newPortal(envOr("NGC_BASE_URL", ""), *apiKey, *org, secureClient).deleteApp(ctx, *appID); err != nil {
+	if err := newPortal(envOr("NGC_BASE_URL", ""), *apiKey, *org, secureClient).deleteApp(ctx, *appID, *force); err != nil {
 		return err
 	}
 	fmt.Printf("Deleted %s\n", target)
@@ -2271,11 +2350,11 @@ func launchHelp(fs *flag.FlagSet) func() {
 				{"Advanced", []string{
 					"--app-features JSON             override applicationFeatures for this session as JSON (inline, @file, or -)",
 					"--partner-secure-data STR       partnerSecureData string bound to the session nonce",
-					"--stream-lookup-id ID           streamLookupId bound to the session nonce",
+					"--stream-lookup-id ID           debug seat id to stream to, sent as streamLookupId in the session nonce",
 					"--user-id ID                    userId bound to the session nonce",
 					"--upstream-media-type TYPE      optional upstream media type, e.g. AUDIO",
 					"--session-host HOST             route the session to a specific host (env GDN_SESSION_HOST)",
-					"--preset NAME                  add a preset query param to the client URL",
+					"--preset NAME                   add a preset query param to the client URL (env GDN_LAUNCH_PRESET)",
 				}},
 			},
 			[]string{
@@ -2325,6 +2404,8 @@ var (
 			"--executable PATH       executable path relative to --dir",
 			"--exec-args ARGS        comma-separated launch arguments",
 			"--env-var KEY:VALUE     launch environment variable (repeatable)",
+			"--cache-policy MODE     PRE_CACHE | ON_DEMAND (default: GDN's, ON_DEMAND)",
+			"--pre-cache-until TIME  RFC 3339 end of pre-caching (PRE_CACHE only)",
 			helpLineDryRunScan,
 			helpLineJSONMachine,
 		}, uploadPerformanceAdvanced...)},
@@ -2349,6 +2430,8 @@ var (
 			"--executable PATH       executable path relative to --dir",
 			"--exec-args ARGS        comma-separated launch arguments",
 			"--env-var KEY:VALUE     launch environment variable (repeatable)",
+			"--cache-policy MODE     PRE_CACHE | ON_DEMAND (default: GDN's, ON_DEMAND)",
+			"--pre-cache-until TIME  RFC 3339 end of pre-caching (PRE_CACHE only)",
 			helpLineDryRunScan,
 			helpLineJSONMachine,
 		}, uploadPerformanceAdvanced...)},

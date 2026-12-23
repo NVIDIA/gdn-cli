@@ -27,6 +27,10 @@ type orgConfig struct {
 	NGCBaseURL    string
 	GDNBaseURL    string
 	ClientBaseURL string
+	// SessionHost and LaunchPreset are app launch defaults for the org: the
+	// session server address and the client preset to put in the launch URL.
+	SessionHost  string
+	LaunchPreset string
 }
 
 // cliConfig is the parsed config file. Orgs are keyed by org name; there is
@@ -45,6 +49,8 @@ var orgFieldByKey = map[string]func(*orgConfig, string){
 	"ngc_base_url":    func(p *orgConfig, v string) { p.NGCBaseURL = v },
 	"gdn_base_url":    func(p *orgConfig, v string) { p.GDNBaseURL = v },
 	"client_base_url": func(p *orgConfig, v string) { p.ClientBaseURL = v },
+	"session_host":    func(p *orgConfig, v string) { p.SessionHost = v },
+	"launch_preset":   func(p *orgConfig, v string) { p.LaunchPreset = v },
 }
 
 // defaultConfigPath returns the config file path. GDN_CONFIG_FILE overrides
@@ -207,6 +213,8 @@ func applyConfig(orgFlag string) {
 	setEnvIfUnset("NGC_BASE_URL", normalizeBaseURL(p.NGCBaseURL))
 	setEnvIfUnset("GDN_BASE_URL", normalizeBaseURL(p.GDNBaseURL))
 	setEnvIfUnset("GDN_CLIENT_URL", normalizeBaseURL(p.ClientBaseURL))
+	setEnvIfUnset("GDN_SESSION_HOST", strings.TrimSpace(p.SessionHost))
+	setEnvIfUnset("GDN_LAUNCH_PRESET", strings.TrimSpace(p.LaunchPreset))
 
 	// Production defaults for the two API bases and the launch client.
 	setEnvIfUnset("NGC_BASE_URL", ngcDefaultBaseURL)
@@ -270,6 +278,8 @@ func writeCLIConfig(cfg cliConfig) error {
 		writeConfigLine(&b, "ngc_base_url", p.NGCBaseURL)
 		writeConfigLine(&b, "gdn_base_url", p.GDNBaseURL)
 		writeConfigLine(&b, "client_base_url", p.ClientBaseURL)
+		writeConfigLine(&b, "session_host", p.SessionHost)
+		writeConfigLine(&b, "launch_preset", p.LaunchPreset)
 	}
 
 	if err := os.WriteFile(cfg.Path, []byte(b.String()), 0o600); err != nil {

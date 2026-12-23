@@ -6,6 +6,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"slices"
@@ -110,18 +111,108 @@ func TestCreateVersionPath(t *testing.T) {
 }
 
 func TestDeleteApp(t *testing.T) {
-	var gotMethod, gotPath string
+	var gotMethod, gotPath, gotQuery string
 	srv := newTLSTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod, gotPath = r.Method, r.URL.Path
+		gotMethod, gotPath, gotQuery = r.Method, r.URL.Path, r.URL.RawQuery
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer srv.Close()
 
-	if err := newPortal(srv.URL, "k", "o", secureClient).deleteApp(context.Background(), "app-7"); err != nil {
+	if err := newPortal(srv.URL, "k", "o", secureClient).deleteApp(context.Background(), "app-7", false); err != nil {
 		t.Fatalf("deleteApp: %v", err)
 	}
 	if gotMethod != http.MethodDelete || gotPath != "/v2/orgs/o/gdn/apps/app-7" {
 		t.Errorf("got %s %s", gotMethod, gotPath)
+	}
+	if gotQuery != "" {
+		t.Errorf("query = %q, want none without force", gotQuery)
+	}
+}
+
+func TestDeleteAppForceSendsForceTrue(t *testing.T) {
+	var gotQuery string
+	srv := newTLSTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.RawQuery
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	if err := newPortal(srv.URL, "k", "o", secureClient).deleteApp(context.Background(), "app-7", true); err != nil {
+		t.Fatalf("deleteApp: %v", err)
+	}
+	if gotQuery != "force=true" {
+		t.Errorf("query = %q, want force=true", gotQuery)
+	}
+}
+
+func TestDeleteAppConflictExplainsLiveReservation(t *testing.T) {
+	calls := 0
+	srv := newTLSTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"type":"urn:kaizen:problem-details:application-has-live-reservations","status":409,"detail":"1 live reservation is bound to the application","requestId":"req-42"}`))
+	}))
+	defer srv.Close()
+
+	err := newPortal(srv.URL, "k", "o", secureClient).deleteApp(context.Background(), "app-7", false)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	for _, want := range []string{"app-7", "live reservation is bound", "--force", "1 live reservation is bound to the application", "request ID req-42"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error missing %q:\n%v", want, err)
+		}
+	}
+	var se *httpStatusError
+	if !errors.As(err, &se) || se.Code != http.StatusConflict {
+		t.Errorf("error does not wrap the 409 status error: %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("calls = %d, want 1", calls)
+	}
+}
+
+func TestDeleteAppReservationCheckUnavailableIsNotRetried(t *testing.T) {
+	calls := 0
+	srv := newTLSTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"type":"urn:kaizen:problem-details:reservation-check-unavailable","status":503}`))
+	}))
+	defer srv.Close()
+
+	err := newPortal(srv.URL, "k", "o", secureClient).deleteApp(context.Background(), "app-7", false)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	for _, want := range []string{"was not deleted", "could not reach CRS", "--force"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error missing %q:\n%v", want, err)
+		}
+	}
+	if calls != 1 {
+		t.Errorf("calls = %d, want 1: the CRS check failure must not be retried", calls)
+	}
+}
+
+func TestDeleteAppForcedFailureKeepsRawError(t *testing.T) {
+	srv := newTLSTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"type":"urn:kaizen:problem-details:application-has-live-reservations"}`))
+	}))
+	defer srv.Close()
+
+	err := newPortal(srv.URL, "k", "o", secureClient).deleteApp(context.Background(), "app-7", true)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if strings.Contains(err.Error(), "run the command again with --force") {
+		t.Errorf("a forced delete must not tell the user to add --force:\n%v", err)
+	}
+	if !strings.Contains(err.Error(), "409") {
+		t.Errorf("error should keep the HTTP status:\n%v", err)
 	}
 }
 
@@ -510,5 +601,41 @@ func TestPoliciesRoundTripWhole(t *testing.T) {
 	}
 	if got, want := f.summary(), "transport RELAY/TCP/ZONE, coverage CUSTOM (us-north-east, eu-west)"; got != want {
 		t.Errorf("summary = %q, want %q", got, want)
+	}
+}
+
+// Only a 503 carries the reservation-check problem. The same type on another
+// retryable status is not that answer: it keeps the retry loop and gets the
+// generic delete error.
+func TestReservationCheckProblemNeedsStatus503(t *testing.T) {
+	body := `{"type":"urn:kaizen:problem-details:reservation-check-unavailable"}`
+	for _, tc := range []struct {
+		code  int
+		final bool
+	}{
+		{http.StatusServiceUnavailable, true},
+		{http.StatusBadGateway, false},
+		{http.StatusTooManyRequests, false},
+	} {
+		se := &httpStatusError{Method: "DELETE", Code: tc.code, Status: http.StatusText(tc.code), Body: body}
+		if got := isFinalProblem(se); got != tc.final {
+			t.Errorf("status %d: isFinalProblem = %v, want %v", tc.code, got, tc.final)
+		}
+		err := deleteAppError("app-7", false, se)
+		if got := strings.Contains(err.Error(), "could not reach CRS"); got != tc.final {
+			t.Errorf("status %d: CRS message = %v, want %v:\n%v", tc.code, got, tc.final, err)
+		}
+	}
+}
+
+func TestServiceUnavailableWithoutProblemTypeKeepsRetryLoop(t *testing.T) {
+	for _, body := range []string{``, `upstream unavailable`, `{"type":"urn:other"}`} {
+		se := &httpStatusError{Method: "DELETE", Code: http.StatusServiceUnavailable, Body: body}
+		if isFinalProblem(se) {
+			t.Errorf("body %q must keep the retry loop", body)
+		}
+		if err := deleteAppError("app-7", false, se); strings.Contains(err.Error(), "CRS") {
+			t.Errorf("body %q must not mention CRS:\n%v", body, err)
+		}
 	}
 }

@@ -23,6 +23,7 @@ const (
 	flagDisplayMode       = "display-mode"
 	flagResolution        = "resolution"
 	flagMaxFPS            = "max-fps"
+	flagCoverageArea      = "coverage-area"
 )
 
 // dryRunPlaceholder stands in for the org or API key on a dry run, which needs

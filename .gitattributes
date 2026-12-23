@@ -22,6 +22,7 @@ bin/gdn binary
 .gitlab-ci.yml                     export-ignore
 .goreleaser.yaml                   export-ignore
 sonar-project.properties           export-ignore
+.coderabbit.yaml                   export-ignore
 test/e2e                           export-ignore
 test/e2e/**                        export-ignore
 test/perf                          export-ignore

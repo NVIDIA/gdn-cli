@@ -480,7 +480,7 @@ func (c *ngcClient) presignDownload(ctx context.Context, remotePath string) (pre
 // sleeps; the backoff belongs to the caller's loop, which owns the attempt
 // count. retry reports whether another attempt is worth making.
 func (c *ngcClient) presignAttempt(ctx context.Context, endpoint, remotePath string) (res presignResult, retryAfter time.Duration, retry bool, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	req, err := newRequest(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return presignResult{}, 0, false, err
 	}
@@ -533,7 +533,7 @@ func (c *ngcClient) presignAttempt(ctx context.Context, endpoint, remotePath str
 // debugGetRaw performs an authenticated GET and returns the raw response body,
 // prefixed with the status line. Used only for GDN_DEBUG diagnostics.
 func (c *ngcClient) debugGetRaw(ctx context.Context, endpoint string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	req, err := newRequest(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -744,7 +744,7 @@ func (c *ngcClient) fetchRangeOnce(ctx context.Context, signedURL string, f *os.
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, signedURL, nil)
+	req, err := newRequest(reqCtx, http.MethodGet, signedURL, nil)
 	if err != nil {
 		return 0, false, err
 	}

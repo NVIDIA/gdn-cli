@@ -198,7 +198,7 @@ func TestPublishSetsDefaultVersionOnNewApp(t *testing.T) {
 	}
 }
 
-func TestPublishSetsDefaultVersionOnAddVersion(t *testing.T) {
+func TestPublishDoesNotChangeDefaultVersionOnAddVersion(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "app.exe"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
@@ -221,8 +221,8 @@ func TestPublishSetsDefaultVersionOnAddVersion(t *testing.T) {
 	if res.AppID != "app-existing" || res.VersionID != "ver-2" {
 		t.Errorf("res = %+v", res)
 	}
-	if *defaultVersionSet != "ver-2" {
-		t.Errorf("defaultVersionId = %q, want ver-2", *defaultVersionSet)
+	if *defaultVersionSet != "" {
+		t.Errorf("defaultVersionId = %q, want empty (adding a version must not change the default version)", *defaultVersionSet)
 	}
 }
 

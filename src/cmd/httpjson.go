@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -41,9 +42,15 @@ type retryLogger func(format string, args ...any)
 // retryPolicy carries the cross-request concerns of httpJSONRetry: where to
 // report retries, and the shared throttle that reacts to server pushback. The
 // zero value logs nothing and applies no throttling.
+//
+// noReplay is for a request that is not safe to send twice, such as one that
+// creates or extends a resource without an idempotency key. It is retried only
+// on 429, the rate-limit answer that turns a request away; a 502, a 503 or a
+// network error may come after the server has acted, so it is returned.
 type retryPolicy struct {
 	log      retryLogger
 	throttle *apiThrottle
+	noReplay bool
 }
 
 // httpJSONRetry calls httpJSON with exponential backoff on 429/502/503. Backoff
@@ -66,7 +73,7 @@ func httpJSONRetry(ctx context.Context, r jsonRequest, p retryPolicy) error {
 		res := r.attempt(ctx, bodyBytes, p)
 		// Out of attempts is the same as a settled answer: hand back whatever
 		// the last one failed with rather than sleeping and trying again.
-		if res.settled || attempt >= retryMaxAttempts-1 {
+		if res.settled || attempt >= retryMaxAttempts-1 || (p.noReplay && !isTooManyRequests(res.err)) {
 			return res.err
 		}
 		if err := waitRetry(ctx, attempt, res.retryAfter, p.log, res.logFormat, res.logArgs...); err != nil {
@@ -93,7 +100,7 @@ func (r jsonRequest) attempt(ctx context.Context, bodyBytes []byte, p retryPolic
 	if bodyBytes != nil {
 		body = bytes.NewReader(bodyBytes)
 	}
-	req, err := http.NewRequestWithContext(ctx, r.method, r.url, body)
+	req, err := newRequest(ctx, r.method, r.url, body)
 	if err != nil {
 		return attemptResult{settled: true, err: err}
 	}
@@ -129,11 +136,66 @@ func (r jsonRequest) attempt(ctx context.Context, bodyBytes []byte, p retryPolic
 		return attemptResult{settled: true, err: r.decode(raw)}
 	}
 
-	err = fmt.Errorf("%s %s -> %s: %s", r.method, r.url, resp.Status, strings.TrimSpace(string(raw)))
-	if !isRetryableStatus(resp.StatusCode) {
-		return attemptResult{settled: true, err: err}
+	statusErr := &httpStatusError{
+		Method: r.method,
+		URL:    r.url,
+		Status: resp.Status,
+		Code:   resp.StatusCode,
+		Body:   strings.TrimSpace(string(raw)),
 	}
-	return attemptResult{err: err, retryAfter: retryAfter, logFormat: "%s", logArgs: []any{err}}
+	if !isRetryableStatus(resp.StatusCode) || isFinalProblem(statusErr) {
+		return attemptResult{settled: true, err: statusErr}
+	}
+	return attemptResult{err: statusErr, retryAfter: retryAfter, logFormat: "%s", logArgs: []any{statusErr}}
+}
+
+// httpStatusError is a non-2xx answer from a JSON API call. Body holds the
+// response body, which is a problem+json document for GDN errors.
+type httpStatusError struct {
+	Method string
+	URL    string
+	Status string
+	Code   int
+	Body   string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("%s %s -> %s: %s", e.Method, e.URL, e.Status, e.Body)
+}
+
+// problemDetails is the part of a problem+json body that the CLI reads.
+type problemDetails struct {
+	Type      string `json:"type"`
+	Detail    string `json:"detail"`
+	RequestID string `json:"requestId"`
+}
+
+// problem decodes the body as problem+json. A body that is not one gives the
+// zero value.
+func (e *httpStatusError) problem() problemDetails {
+	var p problemDetails
+	if json.Unmarshal([]byte(e.Body), &p) != nil {
+		return problemDetails{}
+	}
+	return p
+}
+
+// problemType returns the "type" member of a problem+json body, or "" when the
+// body is not one.
+func (e *httpStatusError) problemType() string {
+	return e.problem().Type
+}
+
+// isReservationCheckUnavailable reports whether the answer is the 503 that
+// Delete Application returns when GDN cannot reach CRS.
+func (e *httpStatusError) isReservationCheckUnavailable() bool {
+	return e.Code == http.StatusServiceUnavailable && e.problemType() == problemReservationCheckUnavailable
+}
+
+// isFinalProblem reports whether a retryable status carries an answer that
+// retrying cannot change within one command.
+func isFinalProblem(err *httpStatusError) bool {
+	return err.isReservationCheckUnavailable()
 }
 
 // decode unmarshals a successful response body, if the caller wanted one.
@@ -158,6 +220,12 @@ func waitRetry(ctx context.Context, attempt int, retryAfter time.Duration, log r
 	case <-time.After(delay):
 		return nil
 	}
+}
+
+// isTooManyRequests reports whether err is a 429 answer.
+func isTooManyRequests(err error) bool {
+	var statusErr *httpStatusError
+	return errors.As(err, &statusErr) && statusErr.Code == http.StatusTooManyRequests
 }
 
 func isRetryableStatus(code int) bool {
